@@ -35,7 +35,11 @@ esp_err_t esp_ble_gattc_write_char(int,int,uint16_t h,size_t n,uint8_t *p,int,in
   writes.push_back({h,std::string(reinterpret_cast<char *>(p),n)}); return ESP_OK;
 }
 esp_err_t esp_ble_gattc_read_char(int,int,uint16_t h,int) { reads.push_back(h); return ESP_OK; }
-struct Text { std::string state; void publish_state(const std::string &s) { state=s; } };
+struct Text {
+ std::string state;
+ std::function<void(const std::string &)> on_publish;
+ void publish_state(const std::string &s) { state=s; if(on_publish) on_publish(s); }
+};
 struct Number { float state=0; void publish_state(float s) { state=s; } };
 Text gate_state_source,car_state_source,pedestrian_state_source,gate_lock_state;
 bool monitor_enabled=false,require_gate_unlock=true;
@@ -519,6 +523,48 @@ int main() {
   for(const auto &bad:std::vector<std::string>{base.substr(0,base.find(';'))+",",base.substr(0,base.find(",J:")),"ACK READ FUNCTION,1:3",base+char(0)}) {
     assert(!settings.decode(bad));
   }
+  // Published completion/selection is a handoff boundary: an immediate consumer
+  // must not lose its first Open to a transaction still marked EDIT_VERIFY.
+  // Exercise the real client re-entrantly at both observable publications.
+  for(int boundary=0;boundary<2;++boundary) for(int guard=0;guard<3;++guard) {
+    reset();esphome::ble_client::Parent hp;EyeOpenClient handoff(false);handoff.p=&hp;ready(handoff);
+    handoff.request_auto_close(2);tick(handoff,250);acknowledge(handoff,base);tick(handoff,250);
+    acknowledge(handoff,"ACK FUNCTION,"+changed.substr(18));tick(handoff,250);
+    bool requested=false;
+    auto open_on_completion=[&](const std::string &value) {
+      if(!requested && value==(boundary==0?"10 sec":"Setting saved and complete readback verified")) {
+        requested=true;handoff.request("PED OPEN");
+      }
+    };
+    (boundary==0?setting_9:settings_result).on_publish=open_on_completion;
+    acknowledge(handoff,changed);
+    setting_9.on_publish=nullptr;settings_result.on_publish=nullptr;
+    assert(requested);
+    if(guard==1) gate_lock_state.state="locked";
+    if(guard==2) handoff.request("STOP");
+    tick(handoff,50);
+    const auto opens=std::count_if(writes.begin(),writes.end(),[](const Write &w){return w.payload=="C=PED OPEN;src=P9999999";});
+    assert(opens==(guard==0?1:0));
+    if(guard==0) {
+      assert(writes.back().payload=="C=PED OPEN;src=P9999999");
+      acknowledge(handoff,"ACK PED OPEN");tick(handoff,1000);
+    } else if(guard==1) {
+      assert(control_result.state=="Not sent: gate lock changed while command was queued");
+    } else {
+      assert(writes.back().payload=="C=STOP;src=P9999999");
+      acknowledge(handoff,"ACK STOP");
+    }
+    assert(settings_write_count()==1);
+  }
+  // The correction must not admit a movement before verified readback exists.
+  reset();esphome::ble_client::Parent active_parent;EyeOpenClient active(false);active.p=&active_parent;ready(active);
+  active.request_auto_close(2);tick(active,250);acknowledge(active,base);tick(active,250);
+  acknowledge(active,"ACK FUNCTION,"+changed.substr(18));tick(active,250);
+  active.request("PED OPEN");
+  acknowledge(active,changed);tick(active,1000);
+  assert(std::none_of(writes.begin(),writes.end(),[](const Write &w){return w.payload=="C=PED OPEN;src=P9999999";}));
+  assert(settings_write_count()==1);
+  setting_9.state.clear();
   // Successful save: exactly one guarded write, followed by full readback.
   reset(); esphome::ble_client::Parent p17; EyeOpenClient c17(false); c17.p=&p17; ready(c17);
   c17.request_auto_close(2); tick(c17,250); assert(writes.back().payload=="C=READ FUNCTION;src=P9999999");

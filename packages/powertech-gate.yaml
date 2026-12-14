@@ -18,7 +18,7 @@ esphome:
   min_version: 2026.10.1
   project:
     name: powertech.eyeopen_gate
-    version: "0.9.0-alpha.24"
+    version: "0.9.0-alpha.25"
   on_boot:
     priority: -100
     then:
@@ -924,8 +924,11 @@ esphome:
             GateSettings edit_baseline_;
             void cancel_settings(const std::string &message) {
               if(edit_stage_!=EDIT_IDLE && settings_write_sent_) settings_uncertain_=true;
-              if(edit_stage_!=EDIT_IDLE) id(settings_result).publish_state(message);
+              const bool was_active=edit_stage_!=EDIT_IDLE;
               edit_stage_=EDIT_IDLE; desired_field_=0; desired_option_.clear(); settings_read_retries_=0; settings_wire_.clear(); settings_write_sent_=false;
+              // A consumer may issue its next command at this publication boundary.
+              // Settle the transaction first, so it can queue behind the completed read.
+              if(was_active) id(settings_result).publish_state(message);
             }
             void accept_settings(const std::string &snapshot) {
               settings_due_=false; next_settings_refresh_=millis()+300000;
@@ -936,21 +939,26 @@ esphome:
               }
               settings_uncertain_=false; // A complete fresh read establishes actual values.
               // During a write, publish the selector only after verified readback.
-              if(edit_stage_!=EDIT_BASELINE) settings.publish();
+              if(edit_stage_==EDIT_IDLE) settings.publish();
               if(edit_stage_==EDIT_BASELINE) {
                 if(settings.value_for(desired_field_)==desired_option_) {
-                  settings.publish(); cancel_settings("Already set; no write needed"); return;
+                  cancel_settings("Already set; no write needed"); settings.publish(); return;
                 }
                 edit_baseline_=settings;
                 settings_wire_=settings.change_command(desired_field_,desired_option_);
                 if(settings_wire_.empty() || !feedback_.confirmed_closed()) {
-                  settings.publish(); cancel_settings("Not sent: incompatible option, dependent current threshold, unknown extension or gate no longer confirmed closed"); return;
+                  cancel_settings("Not sent: incompatible option, dependent current threshold, unknown extension or gate no longer confirmed closed"); settings.publish(); return;
                 }
                 edit_stage_=EDIT_WRITE; settings_read_retries_=0;
               } else if(edit_stage_==EDIT_VERIFY) {
                 const bool matches=settings.matches_command(settings_wire_) && settings.same_metadata(edit_baseline_);
+                // A complete fresh read resolves the actual outcome, including mismatch.
+                // Clear the in-flight flag before completion is published, then publish
+                // selectors only after the settings transaction accepts new commands.
+                settings_write_sent_=false;
                 cancel_settings(matches ? "Setting saved and complete readback verified" : "Readback mismatch; actual values shown; not retried");
                 settings_uncertain_=false;
+                settings.publish();
               } else id(settings_result).publish_state("Configuration read and validated");
             }
             bool auth_blocked_{false};
