@@ -63,6 +63,21 @@ fresh feedback. See
 
 ## Installation
 
+### Verified settings handoff (0.9.0-alpha.25)
+
+Settings completion and selector publications now occur after the settings
+transaction has returned to idle. Previously a consumer reacting immediately to
+either publication could have its first Open rejected as a settings change still
+active. The completed read may queue that original command once; no movement is
+retransmitted. Queued opening still rechecks the software lock and Stop retains
+priority. Requests during an actual pending save remain blocked.
+
+The host regression invokes the real client at both publication boundaries and
+checks one Open, changed-lock rejection and Stop supersession. It fails against
+the previous client. Protocol/feedback suites, 18 Python checks and sanitizers
+pass. Hardware observation remains required; these tests do not establish which
+bridge/controller condition caused any past physical failure.
+
 Requires ESPHome 2026.10.1 or later. The initial hardware package targets the
 ATOM Lite (ESP32-PICO-D4). Other ESP32 boards have not been hardware tested.
 
